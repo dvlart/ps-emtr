@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest an improvement or new reporting workflow.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow
+      description: What admin workflow would this improve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or UI you would like.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: audience
+    attributes:
+      label: Intended audience
+      options:
+        - Single-tenant admin
+        - Delegated admin / MSP
+        - Security / reporting team
+        - Other

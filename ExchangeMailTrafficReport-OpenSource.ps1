@@ -20,10 +20,12 @@ param(
     [string]$WorkerStartDate,
     [string]$WorkerEndDate,
     [string]$WorkerCategory,
+    [string]$WorkerColumns,
     [string]$WorkerExportPath,
     [string]$WorkerStatusPath,
     [string]$WorkerUserPrincipalName,
-    [switch]$WorkerForceReconnect
+    [switch]$WorkerForceReconnect,
+    [switch]$WorkerAllowDependencyInstall
 )
 
 Set-StrictMode -Version Latest
@@ -34,6 +36,7 @@ $script:App = [ordered]@{
     Version     = '1.0.0'
     Author      = 'dvlart'
     Footer      = 'MIT Licensed Open Source | Version 1.0.0 | Created by dvlart'
+    MinimumExchangeOnlineManagementVersion = [version]'3.4.0'
     Categories  = @(
         'TopMailRecipient',
         'TopMailSender',
@@ -44,6 +47,8 @@ $script:App = [ordered]@{
         'TopIntraOrgRecipient',
         'TopIntraOrgSender'
     )
+    DefaultColumns = @('C1', 'C2')
+    CommonColumns  = @('C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9', 'C10')
 }
 
 function Get-WindowsPowerShellPath {
@@ -75,6 +80,7 @@ function Test-SupportedPowerShellHost {
             '-WorkerStartDate', $WorkerStartDate,
             '-WorkerEndDate', $WorkerEndDate,
             '-WorkerCategory', $WorkerCategory,
+            '-WorkerColumns', ('"{0}"' -f $WorkerColumns),
             '-WorkerExportPath', ('"{0}"' -f $WorkerExportPath),
             '-WorkerStatusPath', ('"{0}"' -f $WorkerStatusPath)
         )
@@ -85,6 +91,10 @@ function Test-SupportedPowerShellHost {
 
         if ($WorkerForceReconnect) {
             $argumentList += '-WorkerForceReconnect'
+        }
+
+        if ($WorkerAllowDependencyInstall) {
+            $argumentList += '-WorkerAllowDependencyInstall'
         }
     }
 
@@ -98,7 +108,9 @@ function Save-WorkerResult {
     param(
         [bool]$Success,
         [string]$Message,
-        [int]$RowCount = 0
+        [int]$RowCount = 0,
+        [string[]]$Columns = @(),
+        [string]$Warning = ''
     )
 
     if (-not $WorkerStatusPath) {
@@ -115,6 +127,8 @@ function Save-WorkerResult {
         message  = $Message
         csvPath  = $WorkerExportPath
         rowCount = $RowCount
+        columns  = @($Columns)
+        warning  = $Warning
     }
 
     $payload | ConvertTo-Json | Set-Content -Path $WorkerStatusPath -Encoding UTF8
@@ -125,14 +139,122 @@ function Write-WorkerInfo {
     Write-Host "[INFO] $Message" -ForegroundColor Cyan
 }
 
+function Write-WorkerWarning {
+    param([string]$Message)
+    Write-Host "[ACTION REQUIRED] $Message" -ForegroundColor Yellow
+}
+
+function Confirm-WorkerDependencyChange {
+    param(
+        [string]$Title,
+        [string]$Explanation,
+        [string]$Action
+    )
+
+    Write-Host ''
+    Write-WorkerWarning $Title
+    Write-Host $Explanation -ForegroundColor Yellow
+    Write-Host "Requested action: $Action" -ForegroundColor Yellow
+
+    if ($WorkerAllowDependencyInstall) {
+        Write-WorkerInfo 'Dependency changes were pre-approved for this worker run.'
+        return
+    }
+
+    Write-Host ''
+    Write-Host 'Type YES to allow this change, or press Enter to cancel the report run.' -ForegroundColor Yellow
+    $answer = Read-Host 'Allow dependency change'
+
+    if ($answer -ne 'YES') {
+        throw 'Dependency change was not approved. Install the missing dependency manually, then run the report again.'
+    }
+}
+
+function Get-RequestedColumns {
+    $rawColumns = @()
+
+    if ($WorkerColumns) {
+        $rawColumns = @(
+            $WorkerColumns -split ',' |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ } |
+            Select-Object -Unique
+        )
+    }
+
+    if (@($rawColumns).Count -eq 0) {
+        return @($script:App.DefaultColumns)
+    }
+
+    return @($rawColumns)
+}
+
+function Resolve-ReportColumnSelection {
+    param(
+        [object[]]$Rows,
+        [string[]]$RequestedColumns
+    )
+
+    $availableColumns = @()
+    if (@($Rows).Count -gt 0) {
+        $availableColumns = @($Rows[0].PSObject.Properties.Name)
+    }
+
+    $requested = @($RequestedColumns | Where-Object { $_ } | Select-Object -Unique)
+    if (@($requested).Count -eq 0) {
+        $requested = @($script:App.DefaultColumns)
+    }
+
+    $selected = @($requested | Where-Object { $_ -in $availableColumns })
+    $warning = ''
+
+    if (@($availableColumns).Count -eq 0) {
+        return [pscustomobject]@{
+            Rows            = @()
+            SelectedColumns = @($requested)
+            AvailableColumns = @()
+            Warning         = ''
+        }
+    }
+
+    if (@($selected).Count -eq 0) {
+        $selected = @($availableColumns | Select-Object -First ([Math]::Min(2, @($availableColumns).Count)))
+        $warning = "Requested columns were unavailable. Falling back to: $($selected -join ', ')."
+    }
+    elseif (@($selected).Count -lt @($requested).Count) {
+        $missing = @($requested | Where-Object { $_ -notin $selected })
+        $warning = "Some requested columns were unavailable and were skipped: $($missing -join ', ')."
+    }
+
+    $projectedRows = @($Rows | Select-Object -Property $selected)
+
+    return [pscustomobject]@{
+        Rows             = $projectedRows
+        SelectedColumns  = @($selected)
+        AvailableColumns = @($availableColumns)
+        Warning          = $warning
+    }
+}
+
 function Test-Tls12 {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 }
 
 function Test-NuGetProvider {
     if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
+        $nugetExplanation = @(
+            'PowerShellGet uses the NuGet provider to download modules from repositories such as PSGallery.'
+            'This installs the provider for PowerShell module management.'
+            'It does not connect to Exchange Online.'
+        ) -join ' '
+
+        Confirm-WorkerDependencyChange `
+            -Title 'NuGet package provider is missing.' `
+            -Explanation $nugetExplanation `
+            -Action 'Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope CurrentUser'
+
         Write-WorkerInfo 'Installing NuGet package provider...'
-        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
+        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope CurrentUser -Force | Out-Null
     }
 }
 
@@ -140,31 +262,63 @@ function Test-PowerShellGallery {
     $repository = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
 
     if (-not $repository) {
+        $galleryExplanation = @(
+            'The ExchangeOnlineManagement module is published through PSGallery.'
+            'Registering the default repository allows PowerShellGet to find the module.'
+            'This script will not mark PSGallery as Trusted.'
+        ) -join ' '
+
+        Confirm-WorkerDependencyChange `
+            -Title 'PowerShell Gallery is not registered.' `
+            -Explanation $galleryExplanation `
+            -Action 'Register-PSRepository -Default'
+
         Write-WorkerInfo 'Registering PowerShell Gallery...'
         Register-PSRepository -Default
         $repository = Get-PSRepository -Name PSGallery -ErrorAction Stop
     }
 
     if ($repository.InstallationPolicy -ne 'Trusted') {
-        Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+        Write-WorkerInfo 'PSGallery is registered but not trusted. Leaving its trust policy unchanged.'
     }
 }
 
 function Test-ExchangeOnlineModule {
+    $minimumVersion = $script:App.MinimumExchangeOnlineManagementVersion
     $module = Get-Module -ListAvailable -Name ExchangeOnlineManagement |
+        Where-Object { $_.Version -ge $minimumVersion } |
         Sort-Object Version -Descending |
         Select-Object -First 1
 
     if (-not $module) {
+        $moduleExplanation = @(
+            'This module is required for Connect-ExchangeOnline and Get-MailTrafficSummaryReport.'
+            'The install is scoped to the current user and keeps the PSGallery trust policy unchanged.'
+            "Minimum supported version: $minimumVersion."
+        ) -join ' '
+
+        Confirm-WorkerDependencyChange `
+            -Title 'ExchangeOnlineManagement module is missing or below the supported version.' `
+            -Explanation $moduleExplanation `
+            -Action "Install-Module -Name ExchangeOnlineManagement -MinimumVersion $minimumVersion -Scope CurrentUser -Repository PSGallery"
+
         Write-WorkerInfo 'Installing ExchangeOnlineManagement for the current user...'
-        Install-Module -Name ExchangeOnlineManagement -Scope CurrentUser -Force -AllowClobber
+        Install-Module `
+            -Name ExchangeOnlineManagement `
+            -MinimumVersion $minimumVersion `
+            -Scope CurrentUser `
+            -Repository PSGallery `
+            -Force `
+            -AllowClobber
+
         $module = Get-Module -ListAvailable -Name ExchangeOnlineManagement |
+            Where-Object { $_.Version -ge $minimumVersion } |
             Sort-Object Version -Descending |
             Select-Object -First 1
     }
 
     if (-not $module) {
-        throw 'ExchangeOnlineManagement could not be installed or located.'
+        throw "ExchangeOnlineManagement $minimumVersion or newer could not be installed or located."
     }
 
     Import-Module ExchangeOnlineManagement -RequiredVersion $module.Version -Force
@@ -227,7 +381,9 @@ function Invoke-WorkerReportRun {
 
     Write-WorkerInfo "Running $WorkerCategory report from $WorkerStartDate to $WorkerEndDate..."
     $rawReport = @(Get-MailTrafficSummaryReport -Category $WorkerCategory -StartDate $start -EndDate $end)
-    $report = @($rawReport | Select-Object C1, C2)
+    $requestedColumns = @(Get-RequestedColumns)
+    $columnSelection = Resolve-ReportColumnSelection -Rows $rawReport -RequestedColumns $requestedColumns
+    $report = @($columnSelection.Rows)
 
     $exportDirectory = Split-Path -Path $WorkerExportPath -Parent
     if ($exportDirectory -and -not (Test-Path -LiteralPath $exportDirectory)) {
@@ -245,7 +401,16 @@ function Invoke-WorkerReportRun {
         Write-Host 'The report returned no rows for the selected period.' -ForegroundColor Yellow
     }
 
-    Save-WorkerResult -Success $true -Message 'Report completed successfully.' -RowCount @($report).Count
+    if ($columnSelection.Warning) {
+        Write-Host $columnSelection.Warning -ForegroundColor Yellow
+    }
+
+    Save-WorkerResult `
+        -Success $true `
+        -Message 'Report completed successfully.' `
+        -RowCount @($report).Count `
+        -Columns $columnSelection.SelectedColumns `
+        -Warning $columnSelection.Warning
 }
 
 if ($WorkerMode) {
@@ -302,7 +467,7 @@ function Convert-ToPreviewRows {
         return @()
     }
 
-    @($InputObject | Select-Object C1, C2)
+    @($InputObject | Select-Object *)
 }
 
 function Set-StatusMessage {
@@ -364,6 +529,14 @@ function Update-PreviewGrid {
     $script:ResultsGrid.ItemsSource = $null
     $script:ResultsGrid.ItemsSource = @($normalizedRows)
     $script:ExportButton.IsEnabled = (@($normalizedRows).Count -gt 0) -and -not $script:IsBusy
+
+    if (@($normalizedRows).Count -gt 0) {
+        $columns = @($normalizedRows[0].PSObject.Properties.Name)
+        $script:ResultsMetaText.Text = "Columns: $($columns -join ', ')"
+    }
+    else {
+        $script:ResultsMetaText.Text = 'Columns: none loaded yet'
+    }
 }
 
 function Set-BusyState {
@@ -406,6 +579,54 @@ function Shift-SelectedWeekRange {
     $script:EndPicker.SelectedDate = ([datetime]$script:EndPicker.SelectedDate).Date.AddDays($Days)
 }
 
+function Get-SelectedUiColumns {
+    $selectedItems = @(
+        Get-ColumnSelectorCheckBoxes |
+        Where-Object { $_.IsChecked -eq $true } |
+        ForEach-Object { [string]$_.Tag } |
+        Where-Object { $_ }
+    )
+
+    if (@($selectedItems).Count -eq 0) {
+        return @($script:App.DefaultColumns)
+    }
+
+    return @($selectedItems)
+}
+
+function Get-ColumnSelectorCheckBoxes {
+    if (-not $script:ColumnSelectorPanel) {
+        return @()
+    }
+
+    return @($script:ColumnSelectorPanel.Children | Where-Object { $_ -is [System.Windows.Controls.CheckBox] })
+}
+
+function Set-DefaultColumnSelection {
+    foreach ($checkBox in Get-ColumnSelectorCheckBoxes) {
+        $checkBox.IsChecked = $checkBox.Tag -in $script:App.DefaultColumns
+    }
+}
+
+function Build-ColumnSelector {
+    if (-not $script:ColumnSelectorPanel) {
+        return
+    }
+
+    $script:ColumnSelectorPanel.Children.Clear()
+
+    foreach ($columnName in $script:App.CommonColumns) {
+        $checkBox = [System.Windows.Controls.CheckBox]::new()
+        $checkBox.Content = $columnName
+        $checkBox.Tag = $columnName
+        $checkBox.Margin = [System.Windows.Thickness]::new(0, 0, 12, 8)
+        $checkBox.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#243B53')
+        $checkBox.VerticalAlignment = 'Center'
+        $checkBox.MinWidth = 58
+        $script:ColumnSelectorPanel.Children.Add($checkBox) | Out-Null
+    }
+}
+
 function Export-PreviewRows {
     param([string]$Path)
 
@@ -426,6 +647,7 @@ function Start-ReportWorker {
         [datetime]$Start,
         [datetime]$End,
         [string]$Category,
+        [string[]]$Columns,
         [string]$CsvPath,
         [string]$UserPrincipalName,
         [bool]$ForceReconnect
@@ -449,6 +671,7 @@ function Start-ReportWorker {
         '-WorkerStartDate', $Start.ToString('yyyy-MM-dd'),
         '-WorkerEndDate', $End.ToString('yyyy-MM-dd'),
         '-WorkerCategory', $Category,
+        '-WorkerColumns', ($Columns -join ','),
         '-WorkerExportPath', ('"{0}"' -f $CsvPath),
         '-WorkerStatusPath', ('"{0}"' -f $statusPath)
     )
@@ -490,7 +713,7 @@ function Complete-ReportWorker {
             throw 'The report finished, but the CSV output was not created.'
         }
 
-        $rows = @(Import-Csv -LiteralPath $csvPath | Select-Object C1, C2)
+        $rows = @(Import-Csv -LiteralPath $csvPath | Select-Object *)
         Update-PreviewGrid -Rows $rows
 
         if (@($rows).Count -eq 0) {
@@ -503,9 +726,26 @@ function Complete-ReportWorker {
             ) | Out-Null
         }
         else {
-            Set-StatusMessage -Message "Report loaded and exported to $csvPath" -Brush '#067647'
+            $statusMessage = "Report loaded and exported to $csvPath"
+            if ($status.warning) {
+                $statusMessage = "$statusMessage | Warning: $($status.warning)"
+            }
+
+            Set-StatusMessage -Message $statusMessage -Brush '#067647'
+            $message = @(
+                'Report loaded successfully.'
+                ''
+                "Rows: $(@($rows).Count)"
+                "Columns: $($status.columns -join ', ')"
+                "CSV: $csvPath"
+            ) -join [Environment]::NewLine
+
+            if ($status.warning) {
+                $message = "$message$([Environment]::NewLine)Warning: $($status.warning)"
+            }
+
             [System.Windows.MessageBox]::Show(
-                "Report loaded successfully.`n`nRows: $(@($rows).Count)`nCSV: $csvPath",
+                $message,
                 $script:App.Name,
                 [System.Windows.MessageBoxButton]::OK,
                 [System.Windows.MessageBoxImage]::Information
@@ -539,9 +779,10 @@ function Complete-ReportWorker {
         </Grid.RowDefinitions>
         <Border Grid.Row="0" CornerRadius="24" Padding="24" Margin="0,0,0,20">
             <Border.Background>
-                <LinearGradientBrush StartPoint="0,0.7" EndPoint="1,0">
-                    <GradientStop Color="#12344D" Offset="0" />
-                    <GradientStop Color="#236ea3" Offset="1" />
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop Color="#0F172A" Offset="0" />
+                    <GradientStop Color="#1E293B" Offset="0.55" />
+                    <GradientStop Color="#134E4A" Offset="1" />
                 </LinearGradientBrush>
             </Border.Background>
             <Grid>
@@ -556,8 +797,8 @@ function Complete-ReportWorker {
                     <TextBlock x:Name="RepoLink" Margin="0,6,0,0" FontSize="12" Foreground="#D9E7EF" Cursor="Hand" TextDecorations="Underline"
                                Text="https://github.com/dvlart/ps-emtr" />
                 </StackPanel>
-                <Border Grid.Column="1" CornerRadius="18" Padding="14,8" Background="#12344D" VerticalAlignment="Top">
-                    <TextBlock x:Name="VersionText" Foreground="White" FontWeight="SemiBold" />
+                <Border Grid.Column="1" CornerRadius="18" Padding="14,8" Background="White" BorderBrush="#D8E1EB" BorderThickness="1" VerticalAlignment="Top">
+                    <TextBlock x:Name="VersionText" Foreground="#0F172A" FontWeight="SemiBold" />
                 </Border>
             </Grid>
         </Border>
@@ -568,45 +809,117 @@ function Complete-ReportWorker {
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <Border Grid.Column="0" CornerRadius="22" Padding="20" Background="White" BorderBrush="#D8E1EB" BorderThickness="1">
-                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                    <StackPanel>
-                        <TextBlock Text="Report Setup" FontSize="20" FontWeight="SemiBold" Foreground="#102A43" />
-                        <TextBlock Margin="0,8,0,0" Foreground="#486581" TextWrapping="Wrap"
-                                   Text="Choose a week, sign-in preference, and export destination. The report worker opens in a separate PowerShell window." />
-                        <TextBlock Margin="0,20,0,6" Text="Week Navigation" FontWeight="SemiBold" Foreground="#334E68" />
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="Report Setup" FontSize="20" FontWeight="SemiBold" Foreground="#102A43" />
+                    <TextBlock Grid.Row="0" Margin="0,30,0,0" Foreground="#486581" TextWrapping="Wrap"
+                               Text="Choose a week, sign-in preference, columns, and export destination." />
+
+                    <Border Grid.Row="1" Margin="0,18,0,0" CornerRadius="16" Background="#F8FAFC" BorderBrush="#E4EAF0" BorderThickness="1" Padding="14">
                         <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="44" />
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="44" />
                             </Grid.ColumnDefinitions>
-                            <Button x:Name="BackWeekButton" Grid.Column="0" Height="36" Content="&lt;" FontSize="18" Background="#E7EDF3" BorderBrush="#D8E1EB" />
-                            <Border Grid.Column="1" Margin="12,0" CornerRadius="12" Background="#F8FAFC" BorderBrush="#E4EAF0" BorderThickness="1" Padding="10,8">
+                            <TextBlock Grid.Row="0" Grid.Column="0" Grid.ColumnSpan="3" Margin="0,0,0,10" Text="Week Navigation" FontWeight="SemiBold" Foreground="#334E68" />
+                            <Button x:Name="BackWeekButton" Grid.Row="1" Grid.Column="0" Height="36" Content="&lt;" FontSize="18" Background="#E7EDF3" BorderBrush="#D8E1EB" />
+                            <Border Grid.Row="1" Grid.Column="1" Margin="12,0" CornerRadius="12" Background="White" BorderBrush="#E4EAF0" BorderThickness="1" Padding="10,8">
                                 <TextBlock x:Name="WeekHintText" HorizontalAlignment="Center" TextAlignment="Center" Foreground="#334E68" />
                             </Border>
-                            <Button x:Name="ForwardWeekButton" Grid.Column="2" Height="36" Content="&gt;" FontSize="18" Background="#E7EDF3" BorderBrush="#D8E1EB" />
+                            <Button x:Name="ForwardWeekButton" Grid.Row="1" Grid.Column="2" Height="36" Content="&gt;" FontSize="18" Background="#E7EDF3" BorderBrush="#D8E1EB" />
                         </Grid>
-                        <TextBlock Margin="0,18,0,6" Text="Start Date" FontWeight="SemiBold" Foreground="#334E68" />
-                        <DatePicker x:Name="StartPicker" Height="36" SelectedDateFormat="Short" />
-                        <TextBlock Margin="0,14,0,6" Text="End Date" FontWeight="SemiBold" Foreground="#334E68" />
-                        <DatePicker x:Name="EndPicker" Height="36" SelectedDateFormat="Short" />
-                        <TextBlock Margin="0,14,0,6" Text="Category" FontWeight="SemiBold" Foreground="#334E68" />
-                        <ComboBox x:Name="CategoryBox" Height="36" />
-                        <CheckBox x:Name="ReconnectCheckBox" Margin="0,18,0,0" Content="Disconnect existing EXO session before connecting" Foreground="#243B53" />
-                        <TextBlock Margin="0,18,0,6" Text="Sign-In UPN (Optional)" FontWeight="SemiBold" Foreground="#334E68" />
-                        <TextBox x:Name="UpnBox" Height="36" />
-                        <TextBlock Margin="0,18,0,6" Text="CSV Export Path" FontWeight="SemiBold" Foreground="#334E68" />
+                    </Border>
+
+                    <Grid Grid.Row="2" Margin="0,18,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Margin="0,0,0,6" Text="Start Date" FontWeight="SemiBold" Foreground="#334E68" />
+                            <DatePicker x:Name="StartPicker" Height="36" SelectedDateFormat="Short" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Margin="0,0,0,6" Text="End Date" FontWeight="SemiBold" Foreground="#334E68" />
+                            <DatePicker x:Name="EndPicker" Height="36" SelectedDateFormat="Short" />
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Grid.Row="3" Margin="0,16,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="12" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Margin="0,0,0,6" Text="Category" FontWeight="SemiBold" Foreground="#334E68" />
+                            <ComboBox x:Name="CategoryBox" Height="36" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2">
+                            <TextBlock Margin="0,0,0,6" Text="Sign-In UPN (Optional)" FontWeight="SemiBold" Foreground="#334E68" />
+                            <TextBox x:Name="UpnBox" Height="36" />
+                        </StackPanel>
+                    </Grid>
+
+                    <StackPanel Grid.Row="4" Margin="0,16,0,0">
+                        <TextBlock Margin="0,0,0,6" Text="Columns To Export" FontWeight="SemiBold" Foreground="#334E68" />
+                        <Border CornerRadius="12" Background="#F8FAFC" BorderBrush="#E4EAF0" BorderThickness="1" Padding="10">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+                                <Button x:Name="ResetColumnsButton"
+                                        Grid.Row="0"
+                                        Height="30"
+                                        HorizontalAlignment="Left"
+                                        Content="Reset To C1 and C2"
+                                        Background="#E7EDF3"
+                                        BorderBrush="#D8E1EB" />
+                                <WrapPanel x:Name="ColumnSelectorPanel" Grid.Row="1" Margin="0,10,0,0" />
+                                <TextBlock Grid.Row="2" Margin="0,8,0,0" Foreground="#486581" TextWrapping="Wrap"
+                                           Text="Default selection is C1 and C2. If chosen columns are unavailable, the app falls back automatically." />
+                                <CheckBox x:Name="ReconnectCheckBox"
+                                          Grid.Row="3"
+                                          Margin="0,10,0,0"
+                                          Content="Disconnect existing EXO session before connecting"
+                                          Foreground="#243B53" />
+                            </Grid>
+                        </Border>
+                        <TextBlock Margin="0,16,0,6" Text="CSV Export Path" FontWeight="SemiBold" Foreground="#334E68" />
                         <TextBox x:Name="ExportPathBox" Height="36" TextWrapping="Wrap" />
-                        <Grid Margin="0,18,0,0">
+                        <Grid Margin="0,16,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="*" />
                             </Grid.ColumnDefinitions>
                             <Button x:Name="BrowseButton" Grid.Column="0" Height="38" Margin="0,0,8,0" Content="Browse..." Background="#E7EDF3" BorderBrush="#D8E1EB" />
-                            <Button x:Name="RunButton" Grid.Column="1" Height="38" Margin="8,0,0,0" Content="Run Report" Background="#177245" Foreground="White" BorderBrush="#177245" FontWeight="SemiBold" />
+                            <Button x:Name="RunButton"
+                                    Grid.Column="1"
+                                    Height="38"
+                                    Margin="8,0,0,0"
+                                    Content="Run Report"
+                                    Background="#177245"
+                                    Foreground="White"
+                                    BorderBrush="#177245"
+                                    FontWeight="SemiBold" />
                         </Grid>
                     </StackPanel>
-                </ScrollViewer>
+                </Grid>
             </Border>
             <Border Grid.Column="2" CornerRadius="22" Padding="20" Background="White" BorderBrush="#D8E1EB" BorderThickness="1">
                 <Grid>
@@ -623,9 +936,17 @@ function Complete-ReportWorker {
                         <StackPanel>
                             <TextBlock Text="Results Preview" FontSize="20" FontWeight="SemiBold" Foreground="#102A43" />
                             <TextBlock Margin="0,8,0,0" Foreground="#486581"
-                                       Text="Only the C1 and C2 columns are shown and exported in this open-source edition." />
+                                       Text="The preview reflects the selected export columns, with automatic fallback if some requested columns are unavailable." />
+                            <TextBlock x:Name="ResultsMetaText" Margin="0,6,0,0" Foreground="#334E68" FontWeight="SemiBold" />
                         </StackPanel>
-                        <Button x:Name="ExportButton" Grid.Column="1" Width="150" Height="38" Content="Export Preview" Background="#E7EDF3" BorderBrush="#D8E1EB" IsEnabled="False" />
+                        <Button x:Name="ExportButton"
+                                Grid.Column="1"
+                                Width="150"
+                                Height="38"
+                                Content="Export Preview"
+                                Background="#E7EDF3"
+                                BorderBrush="#D8E1EB"
+                                IsEnabled="False" />
                     </Grid>
                     <DataGrid x:Name="ResultsGrid"
                               Grid.Row="1"
@@ -642,8 +963,16 @@ function Complete-ReportWorker {
                               BorderThickness="1"
                               HorizontalGridLinesBrush="#E4EAF0"
                               VerticalGridLinesBrush="#FFFFFF" />
-                    <Border Grid.Row="2" Margin="0,16,0,0" Padding="14,10" CornerRadius="14" Background="#F8FAFC" BorderBrush="#E4EAF0" BorderThickness="1">
-                        <TextBlock Text="The report launches in a visible PowerShell window so the Exchange Online sign-in prompt can display normally." Foreground="#486581" TextWrapping="Wrap" />
+                    <Border Grid.Row="2"
+                            Margin="0,16,0,0"
+                            Padding="14,10"
+                            CornerRadius="14"
+                            Background="#F8FAFC"
+                            BorderBrush="#E4EAF0"
+                            BorderThickness="1">
+                        <TextBlock Text="The report launches in a visible PowerShell window so the sign-in prompt can display normally."
+                                   Foreground="#486581"
+                                   TextWrapping="Wrap" />
                     </Border>
                 </Grid>
             </Border>
@@ -669,12 +998,15 @@ $script:WeekHintText = $script:Window.FindName('WeekHintText')
 $script:StartPicker = $script:Window.FindName('StartPicker')
 $script:EndPicker = $script:Window.FindName('EndPicker')
 $script:CategoryBox = $script:Window.FindName('CategoryBox')
+$script:ResetColumnsButton = $script:Window.FindName('ResetColumnsButton')
+$script:ColumnSelectorPanel = $script:Window.FindName('ColumnSelectorPanel')
 $script:ReconnectCheckBox = $script:Window.FindName('ReconnectCheckBox')
 $script:UpnBox = $script:Window.FindName('UpnBox')
 $script:ExportPathBox = $script:Window.FindName('ExportPathBox')
 $script:BrowseButton = $script:Window.FindName('BrowseButton')
 $script:RunButton = $script:Window.FindName('RunButton')
 $script:ResultsGrid = $script:Window.FindName('ResultsGrid')
+$script:ResultsMetaText = $script:Window.FindName('ResultsMetaText')
 $script:ExportButton = $script:Window.FindName('ExportButton')
 $script:StatusText = $script:Window.FindName('StatusText')
 $script:FooterText = $script:Window.FindName('FooterText')
@@ -725,6 +1057,8 @@ foreach ($category in $script:App.Categories) {
 }
 
 $script:CategoryBox.SelectedItem = 'TopMailRecipient'
+Build-ColumnSelector
+Set-DefaultColumnSelection
 Update-PreviewGrid -Rows @()
 Refresh-ExportPathSuggestion
 
@@ -767,6 +1101,10 @@ $script:CategoryBox.Add_SelectionChanged({
     Refresh-ExportPathSuggestion
 })
 
+$script:ResetColumnsButton.Add_Click({
+    Set-DefaultColumnSelection
+})
+
 $script:BrowseButton.Add_Click({
     try {
         $dialog = [Microsoft.Win32.SaveFileDialog]::new()
@@ -801,6 +1139,7 @@ $script:RunButton.Add_Click({
         $start = ([datetime]$script:StartPicker.SelectedDate).Date
         $end = ([datetime]$script:EndPicker.SelectedDate).Date
         $category = [string]$script:CategoryBox.SelectedItem
+        $columns = @(Get-SelectedUiColumns)
         $csvPath = $script:ExportPathBox.Text.Trim()
         $upn = $script:UpnBox.Text.Trim()
         $forceReconnect = $script:ReconnectCheckBox.IsChecked -eq $true
@@ -816,8 +1155,8 @@ $script:RunButton.Add_Click({
 
         Test-DateWindow -Start $start -End $end
         Set-BusyState -Busy $true
-        Set-StatusMessage -Message 'Opening a visible PowerShell window for Exchange sign-in and report generation...' -Brush '#0B4F6C'
-        Start-ReportWorker -Start $start -End $end -Category $category -CsvPath $csvPath -UserPrincipalName $upn -ForceReconnect $forceReconnect
+        Set-StatusMessage -Message "Opening a visible PowerShell window for Exchange sign-in and report generation... Requested columns: $($columns -join ', ')" -Brush '#0B4F6C'
+        Start-ReportWorker -Start $start -End $end -Category $category -Columns $columns -CsvPath $csvPath -UserPrincipalName $upn -ForceReconnect $forceReconnect
     }
     catch {
         Set-BusyState -Busy $false

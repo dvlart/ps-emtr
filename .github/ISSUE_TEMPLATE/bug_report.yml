@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a reproducible problem with the Exchange Mail Traffic Report tool.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Please avoid sharing tenant names, email addresses, access tokens, or exported report data.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What went wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the smallest set of steps that reproduces the issue.
+      placeholder: |
+        1. Run .\ExchangeMailTrafficReport-OpenSource.ps1
+        2. Select ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: input
+    id: powershell
+    attributes:
+      label: PowerShell version
+      placeholder: "Example: Windows PowerShell 5.1 or PowerShell 7.4"
+  - type: input
+    id: module
+    attributes:
+      label: ExchangeOnlineManagement version
+      placeholder: "Run: Get-Module ExchangeOnlineManagement -ListAvailable"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant error output
+      render: text

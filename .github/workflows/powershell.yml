@@ -1,0 +1,48 @@
+name: PowerShell CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Static checks and Pester tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        shell: pwsh
+        run: |
+          $installModuleCommand = Get-Command Install-Module
+          if ($installModuleCommand.Parameters.ContainsKey('TrustRepository')) {
+            Install-Module -Name Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -TrustRepository
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -TrustRepository
+          }
+          else {
+            Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+            Install-Module -Name Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force
+          }
+
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $results = Invoke-ScriptAnalyzer -Path .\ExchangeMailTrafficReport-OpenSource.ps1 -Severity Error -Recurse
+          $results | Format-Table -AutoSize
+          if ($results) {
+            throw 'PSScriptAnalyzer found one or more errors.'
+          }
+
+      - name: Run Pester
+        shell: pwsh
+        run: |
+          Invoke-Pester -Path .\Tests -CI
